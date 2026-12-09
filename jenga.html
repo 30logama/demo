@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WebXR Hand-Tracking Jenga (Zero-Phasing)</title>
+  <title>WebXR Hand-Tracking Jenga (Fixed Colliders)</title>
   <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/gh/c-frame/aframe-physics-system@v4.2.2/dist/aframe-physics-system.min.js"></script>
 
@@ -12,25 +12,26 @@
     const TABLE_TOP_Y = 0.80;
     const BLOCK_WIDTH = 0.095;
     const BLOCK_HEIGHT = 0.052;
-    const BLOCK_LENGTH = 0.285;
-    const SIDE_GAP = 0.0035; // 3.5mm clearance prevents adjacent box colliders from overlapping
+    const BLOCK_LENGTH = 0.285; // Exactly 3 * BLOCK_WIDTH
+    const SIDE_GAP = 0.002;
 
     /**
-     * Configure rigid wood-on-wood physics contact material so blocks don't sink/phase into each other
+     * High-precision wood contact material & sub-stepping
      */
     AFRAME.registerComponent('rigid-wood-physics', {
       init: function () {
         this.el.sceneEl.addEventListener('physics-started', () => {
-          const world = this.el.sceneEl.systems.physics.driver.world;
-          if (!world) return;
+          const driver = this.el.sceneEl.systems.physics.driver;
+          if (!driver || !driver.world) return;
 
-          // Make default contact material stiff and high-friction (no spongy phasing)
-          world.defaultContactMaterial.friction = 0.95;
+          driver.fixedTimeStep = 1 / 120;
+          driver.maxSubSteps = 10;
+
+          const world = driver.world;
+          world.defaultContactMaterial.friction = 0.9;
           world.defaultContactMaterial.restitution = 0.0;
-          world.defaultContactMaterial.contactEquationStiffness = 1e8;
-          world.defaultContactMaterial.contactEquationRelaxation = 3;
-          world.defaultContactMaterial.frictionEquationStiffness = 1e8;
-          world.defaultContactMaterial.frictionEquationRelaxation = 3;
+          world.defaultContactMaterial.contactEquationStiffness = 5e7;
+          world.defaultContactMaterial.contactEquationRelaxation = 4;
         });
       }
     });
@@ -52,7 +53,7 @@
         this.cursor = document.createElement('a-sphere');
         this.cursor.setAttribute('radius', '0.008');
         this.cursor.setAttribute('color', '#4CC3D9');
-        this.cursor.setAttribute('opacity', '0.75');
+        this.cursor.setAttribute('opacity', '0.8');
         this.el.sceneEl.appendChild(this.cursor);
 
         // Translucent green ghost block for top-of-tower placement
@@ -152,7 +153,7 @@
         const highestY = this.getHighestBlockY();
         const distFromCenter = Math.hypot(heldPos.x, heldPos.z - TOWER_Z);
 
-        if (heldPos.y > highestY - 0.04 && distFromCenter < 0.24) {
+        if (heldPos.y > highestY - 0.04 && distFromCenter < 0.25) {
           const approxLayer = Math.round((highestY - TABLE_TOP_Y - BLOCK_HEIGHT / 2) / BLOCK_HEIGHT);
           const nextLayer = approxLayer + 1;
           const isEven = nextLayer % 2 === 0;
@@ -189,7 +190,7 @@
           this.hoveredEl = null;
           this.grabbedEl.setAttribute('material', 'color', '#FFD166');
 
-          // Disable collision response while pulling so it doesn't drag or phase through neighbors
+          // Disable collision while sliding the block out
           this.grabbedEl.body.collisionResponse = false;
           this.grabbedEl.body.type = CANNON.Body.KINEMATIC;
           this.grabbedEl.body.updateMassProperties();
@@ -228,12 +229,23 @@
           releasedBlock.body.updateMassProperties();
           releasedBlock.body.wakeUp();
 
-          // Only wake blocks ABOVE where the piece was pulled from (prevents bottom layers from jitter-exploding)
-          document.querySelectorAll('.jenga-block').forEach((b) => {
-            if (b !== releasedBlock && b.body && b.body.position.y > pulledY - 0.02) {
-              b.body.wakeUp();
-            }
-          });
+          // Check structural balance: only wake upper layers if the tower is still supported
+          // If a layer has no middle block AND both outer blocks removed, the whole tower collapses!
+          const towerComp = document.querySelector('[jenga-tower]').components['jenga-tower'];
+          if (towerComp && towerComp.isTowerUnstable()) {
+            document.querySelectorAll('.jenga-block').forEach((b) => {
+              if (b.body) b.body.wakeUp();
+            });
+          } else {
+            // Gently settle only the newly placed piece without shaking lower rows
+            setTimeout(() => {
+              if (releasedBlock.body && this.grabbedEl !== releasedBlock) {
+                releasedBlock.body.velocity.set(0, 0, 0);
+                releasedBlock.body.angularVelocity.set(0, 0, 0);
+                releasedBlock.body.sleep();
+              }
+            }, 350);
+          }
 
           this.ghostBlock.setAttribute('visible', 'false');
           this.snapTarget = null;
@@ -255,6 +267,39 @@
         }
       },
 
+      /**
+       * Checks if any layer below the top 2 rows has lost all support (e.g., all 3 removed or only 1 outer block left)
+       */
+      isTowerUnstable: function () {
+        const blocks = Array.from(document.querySelectorAll('.jenga-block'));
+        const highestY = blocks.reduce((max, b) => Math.max(max, b.object3D.position.y), TABLE_TOP_Y);
+
+        // Group blocks by layer height
+        const layers = {};
+        blocks.forEach((b) => {
+          const y = b.object3D.position.y;
+          // Ignore top 2 incomplete rows being built
+          if (y > highestY - BLOCK_HEIGHT * 1.6) return;
+
+          const rowIdx = Math.round((y - TABLE_TOP_Y - BLOCK_HEIGHT / 2) / BLOCK_HEIGHT);
+          if (!layers[rowIdx]) layers[rowIdx] = [];
+          layers[rowIdx].push(b.object3D.position);
+        });
+
+        for (const rowIdx in layers) {
+          const rowBlocks = layers[rowIdx];
+          if (rowBlocks.length === 0) return true; // Empty row -> collapse!
+          if (rowBlocks.length === 1) {
+            // If only 1 block remains and it's on the far edge (not the center piece) -> collapse!
+            const p = rowBlocks[0];
+            const isEven = Number(rowIdx) % 2 === 0;
+            const offset = isEven ? Math.abs(p.x) : Math.abs(p.z - TOWER_Z);
+            if (offset > BLOCK_WIDTH * 0.5) return true;
+          }
+        }
+        return false;
+      },
+
       buildTower: function () {
         const existing = this.el.querySelectorAll('.jenga-block');
         existing.forEach((b) => b.parentNode.removeChild(b));
@@ -263,8 +308,7 @@
 
         for (let row = 0; row < this.data.layers; row++) {
           const isEven = row % 2 === 0;
-          // 0.2mm vertical margin prevents initial bounding-box overlap between stacked layers
-          const y = TABLE_TOP_Y + BLOCK_HEIGHT / 2 + row * (BLOCK_HEIGHT + 0.0002);
+          const y = TABLE_TOP_Y + BLOCK_HEIGHT / 2 + row * BLOCK_HEIGHT;
 
           for (let col = -1; col <= 1; col++) {
             const block = document.createElement('a-box');
@@ -285,10 +329,10 @@
             block.setAttribute('rotation', `0 ${rotY} 0`);
             block.setAttribute('material', `color: ${shade}; roughness: 0.8; metalness: 0.05`);
 
-            // Explicit box shape matching exact dimensions prevents collider mismatch on 90° rotated layers
+            // Let A-Frame auto-calculate the exact rotated box collider (NO manual halfExtents)
             block.setAttribute(
               'dynamic-body',
-              `shape: box; halfExtents: ${BLOCK_WIDTH / 2} ${BLOCK_HEIGHT / 2} ${BLOCK_LENGTH / 2}; mass: 0.5; linearDamping: 0.5; angularDamping: 0.65; allowSleep: true; sleepSpeedLimit: 0.25; sleepTimeLimit: 0.15`
+              'mass: 0.5; linearDamping: 0.4; angularDamping: 0.5; allowSleep: true; sleepSpeedLimit: 0.2; sleepTimeLimit: 0.15'
             );
 
             block.addEventListener('body-loaded', () => {
@@ -338,7 +382,7 @@
   <a-scene
     rigid-wood-physics
     webxr="requiredFeatures: hand-tracking, local-floor;"
-    physics="gravity: -9.8; iterations: 50; friction: 0.95; restitution: 0.0; allowSleep: true"
+    physics="gravity: -9.8; iterations: 40; friction: 0.9; restitution: 0.0; allowSleep: true"
     background="color: #1E242B"
   >
     <a-light type="ambient" color="#FFFFFF" intensity="0.65"></a-light>
@@ -362,7 +406,7 @@
       depth="0.9"
       color="#4A3525"
       material="roughness: 0.9"
-      static-body="shape: box; halfExtents: 0.6 0.4 0.45"
+      static-body
     ></a-box>
 
     <!-- Physical Reset Button -->
@@ -387,7 +431,7 @@
     <!-- Instructions Sign -->
     <a-entity position="0 1.45 -1.1">
       <a-text
-        value="VR HAND-TRACKING JENGA\n• Pinch thumb + index near a glowing block to pull it out\n• Bring it to the top until the green ghost appears\n• Release pinch to stack it neatly!"
+        value="VR HAND-TRACKING JENGA\n• Pinch thumb + index near a glowing block to pull it out\n• Release near the green ghost block on top to stack it\n• Leave at least 1 center piece (or 2 outer pieces) per row!"
         align="center"
         color="#E0E6ED"
         width="1.8"
