@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WebXR Hand-Tracking Jenga (Ultra-Stable)</title>
+  <title>WebXR Hand-Tracking Jenga (Zero-Phasing)</title>
   <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/gh/c-frame/aframe-physics-system@v4.2.2/dist/aframe-physics-system.min.js"></script>
 
@@ -13,6 +13,27 @@
     const BLOCK_WIDTH = 0.095;
     const BLOCK_HEIGHT = 0.052;
     const BLOCK_LENGTH = 0.285;
+    const SIDE_GAP = 0.0035; // 3.5mm clearance prevents adjacent box colliders from overlapping
+
+    /**
+     * Configure rigid wood-on-wood physics contact material so blocks don't sink/phase into each other
+     */
+    AFRAME.registerComponent('rigid-wood-physics', {
+      init: function () {
+        this.el.sceneEl.addEventListener('physics-started', () => {
+          const world = this.el.sceneEl.systems.physics.driver.world;
+          if (!world) return;
+
+          // Make default contact material stiff and high-friction (no spongy phasing)
+          world.defaultContactMaterial.friction = 0.95;
+          world.defaultContactMaterial.restitution = 0.0;
+          world.defaultContactMaterial.contactEquationStiffness = 1e8;
+          world.defaultContactMaterial.contactEquationRelaxation = 3;
+          world.defaultContactMaterial.frictionEquationStiffness = 1e8;
+          world.defaultContactMaterial.frictionEquationRelaxation = 3;
+        });
+      }
+    });
 
     AFRAME.registerComponent('jenga-hand', {
       schema: {
@@ -27,7 +48,7 @@
         this.handQuat = new THREE.Quaternion();
         this.snapTarget = null;
 
-        // Visual-only fingertip cursor (NO physics body so touching never knocks blocks over)
+        // Visual-only fingertip cursor
         this.cursor = document.createElement('a-sphere');
         this.cursor.setAttribute('radius', '0.008');
         this.cursor.setAttribute('color', '#4CC3D9');
@@ -63,7 +84,6 @@
           this.el.object3D.getWorldQuaternion(this.handQuat);
         }
 
-        // Update visual-only cursor position
         this.cursor.object3D.position.copy(this.pinchPos);
 
         if (!this.grabbedEl) {
@@ -72,7 +92,6 @@
           return;
         }
 
-        // Move grabbed block smoothly with pinched fingers
         if (this.grabbedEl && this.grabbedEl.body) {
           const targetPos = this.pinchPos.clone().add(this.grabOffset);
 
@@ -140,8 +159,8 @@
           const snapY = highestY + BLOCK_HEIGHT;
 
           const rawOffset = isEven ? heldPos.x : (heldPos.z - TOWER_Z);
-          const slotIndex = Math.max(-1, Math.min(1, Math.round(rawOffset / BLOCK_WIDTH)));
-          const slotOffset = slotIndex * BLOCK_WIDTH;
+          const slotIndex = Math.max(-1, Math.min(1, Math.round(rawOffset / (BLOCK_WIDTH + SIDE_GAP))));
+          const slotOffset = slotIndex * (BLOCK_WIDTH + SIDE_GAP);
 
           const snapX = isEven ? slotOffset : 0;
           const snapZ = isEven ? TOWER_Z : TOWER_Z + slotOffset;
@@ -170,7 +189,7 @@
           this.hoveredEl = null;
           this.grabbedEl.setAttribute('material', 'color', '#FFD166');
 
-          // Keep other blocks asleep and disable collision while pulling out
+          // Disable collision response while pulling so it doesn't drag or phase through neighbors
           this.grabbedEl.body.collisionResponse = false;
           this.grabbedEl.body.type = CANNON.Body.KINEMATIC;
           this.grabbedEl.body.updateMassProperties();
@@ -183,32 +202,38 @@
 
       onPinchEnd: function () {
         if (this.grabbedEl && this.grabbedEl.body) {
-          const origColor = this.grabbedEl.getAttribute('data-color');
-          this.grabbedEl.setAttribute('material', 'color', origColor);
+          const releasedBlock = this.grabbedEl;
+          const origColor = releasedBlock.getAttribute('data-color');
+          releasedBlock.setAttribute('material', 'color', origColor);
+
+          const pulledY = releasedBlock.body.position.y;
 
           if (this.snapTarget) {
-            this.grabbedEl.body.position.set(
+            releasedBlock.body.position.set(
               this.snapTarget.x,
               this.snapTarget.y,
               this.snapTarget.z
             );
             const euler = new THREE.Euler(0, THREE.MathUtils.degToRad(this.snapTarget.rotY), 0);
             const quat = new THREE.Quaternion().setFromEuler(euler);
-            this.grabbedEl.body.quaternion.set(quat.x, quat.y, quat.z, quat.w);
+            releasedBlock.body.quaternion.set(quat.x, quat.y, quat.z, quat.w);
           }
 
-          // Wake up the tower now that the block is placed, and apply dynamic physics
-          document.querySelectorAll('.jenga-block').forEach((b) => {
-            if (b.body) b.body.wakeUp();
-          });
+          // Re-enable solid physics on the placed block
+          releasedBlock.body.collisionResponse = true;
+          releasedBlock.body.type = CANNON.Body.DYNAMIC;
+          releasedBlock.body.mass = 0.5;
+          releasedBlock.body.velocity.set(0, 0, 0);
+          releasedBlock.body.angularVelocity.set(0, 0, 0);
+          releasedBlock.body.updateMassProperties();
+          releasedBlock.body.wakeUp();
 
-          this.grabbedEl.body.collisionResponse = true;
-          this.grabbedEl.body.type = CANNON.Body.DYNAMIC;
-          this.grabbedEl.body.mass = 0.5;
-          this.grabbedEl.body.velocity.set(0, 0, 0);
-          this.grabbedEl.body.angularVelocity.set(0, 0, 0);
-          this.grabbedEl.body.updateMassProperties();
-          this.grabbedEl.body.wakeUp();
+          // Only wake blocks ABOVE where the piece was pulled from (prevents bottom layers from jitter-exploding)
+          document.querySelectorAll('.jenga-block').forEach((b) => {
+            if (b !== releasedBlock && b.body && b.body.position.y > pulledY - 0.02) {
+              b.body.wakeUp();
+            }
+          });
 
           this.ghostBlock.setAttribute('visible', 'false');
           this.snapTarget = null;
@@ -234,16 +259,16 @@
         const existing = this.el.querySelectorAll('.jenga-block');
         existing.forEach((b) => b.parentNode.removeChild(b));
 
-        const sideGap = 0.001;
         const woodShades = ['#D4A373', '#CCD5AE', '#E9EDC9', '#FAEDCD', '#DDB892'];
 
         for (let row = 0; row < this.data.layers; row++) {
           const isEven = row % 2 === 0;
-          const y = TABLE_TOP_Y + BLOCK_HEIGHT / 2 + row * BLOCK_HEIGHT;
+          // 0.2mm vertical margin prevents initial bounding-box overlap between stacked layers
+          const y = TABLE_TOP_Y + BLOCK_HEIGHT / 2 + row * (BLOCK_HEIGHT + 0.0002);
 
           for (let col = -1; col <= 1; col++) {
             const block = document.createElement('a-box');
-            const offset = col * (BLOCK_WIDTH + sideGap);
+            const offset = col * (BLOCK_WIDTH + SIDE_GAP);
 
             const x = isEven ? offset : 0;
             const z = isEven ? TOWER_Z : TOWER_Z + offset;
@@ -260,9 +285,10 @@
             block.setAttribute('rotation', `0 ${rotY} 0`);
             block.setAttribute('material', `color: ${shade}; roughness: 0.8; metalness: 0.05`);
 
+            // Explicit box shape matching exact dimensions prevents collider mismatch on 90° rotated layers
             block.setAttribute(
               'dynamic-body',
-              'mass: 0.5; linearDamping: 0.45; angularDamping: 0.6; allowSleep: true; sleepSpeedLimit: 0.25; sleepTimeLimit: 0.15'
+              `shape: box; halfExtents: ${BLOCK_WIDTH / 2} ${BLOCK_HEIGHT / 2} ${BLOCK_LENGTH / 2}; mass: 0.5; linearDamping: 0.5; angularDamping: 0.65; allowSleep: true; sleepSpeedLimit: 0.25; sleepTimeLimit: 0.15`
             );
 
             block.addEventListener('body-loaded', () => {
@@ -310,8 +336,9 @@
 
 <body>
   <a-scene
+    rigid-wood-physics
     webxr="requiredFeatures: hand-tracking, local-floor;"
-    physics="gravity: -9.8; iterations: 40; friction: 1.0; restitution: 0.0; allowSleep: true"
+    physics="gravity: -9.8; iterations: 50; friction: 0.95; restitution: 0.0; allowSleep: true"
     background="color: #1E242B"
   >
     <a-light type="ambient" color="#FFFFFF" intensity="0.65"></a-light>
@@ -335,7 +362,7 @@
       depth="0.9"
       color="#4A3525"
       material="roughness: 0.9"
-      static-body
+      static-body="shape: box; halfExtents: 0.6 0.4 0.45"
     ></a-box>
 
     <!-- Physical Reset Button -->
@@ -360,7 +387,7 @@
     <!-- Instructions Sign -->
     <a-entity position="0 1.45 -1.1">
       <a-text
-        value="VR HAND-TRACKING JENGA\n• Touching blocks won't knock them over!\n• Pinch thumb + index near a glowing block to pull it out\n• Release near the green ghost block on top to stack it"
+        value="VR HAND-TRACKING JENGA\n• Pinch thumb + index near a glowing block to pull it out\n• Bring it to the top until the green ghost appears\n• Release pinch to stack it neatly!"
         align="center"
         color="#E0E6ED"
         width="1.8"
