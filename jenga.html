@@ -292,4 +292,40 @@
         align="center"
         position="0 0.02 0"
         rotation="-90 0 0"
-        scale="0.1
+        scale="0.18 0.18 0.18"
+        color="#FFFFFF"
+      ></a-text>
+    </a-cylinder>
+
+    <!-- Instructions Sign -->
+    <a-entity position="0 1.45 -1.1">
+      <a-text
+        value="VR HAND-TRACKING JENGA\n• Poke loose blocks with your index finger\n• Pinch thumb + index to grab & place\n• Tap red button on table to reset"
+        align="center"
+        color="#E0E6ED"
+        width="1.8"
+      ></a-text>
+    </a-entity>
+
+    <!-- Jenga Tower Spawn Anchor -->
+    <a-entity jenga-tower="layers: 14"></a-entity>
+
+    <!-- Player Rig (Hand-Tracking Only) -->
+    <a-entity id="rig" position="0 0 0">
+      <a-camera position="0 1.35 0" look-controls="enabled: true"></a-camera>
+
+      <a-entity
+        id="left-hand"
+        hand-tracking-controls="hand: left; modelColor: #90E0EF"
+        jenga-hand="hand: left"
+      ></a-entity>
+
+      <a-entity
+        id="right-hand"
+        hand-tracking-controls="hand: right; modelColor: #90E0EF"
+        jenga-hand="hand: right"
+      ></a-entity>
+    </a-entity>
+  </a-scene>
+</body>
+</html>
