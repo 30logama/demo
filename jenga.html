@@ -3,16 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WebXR Hand-Tracking Jenga</title>
-  <!-- A-Frame & Physics System -->
+  <title>WebXR Hand-Tracking Jenga (Stable Physics)</title>
   <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/gh/c-frame/aframe-physics-system@v4.2.2/dist/aframe-physics-system.min.js"></script>
 
   <script>
     /**
      * Custom Hand-Tracking Grab & Poke Component
-     * - Attaches a physical fingertip collider for pushing blocks.
-     * - Listens to WebXR 'pinchstarted' and 'pinchended' to grab/release blocks.
      */
     AFRAME.registerComponent('jenga-hand', {
       schema: {
@@ -26,15 +23,14 @@
         this.pinchPos = new THREE.Vector3();
         this.handQuat = new THREE.Quaternion();
 
-        // Create a tiny kinematic sphere at the index tip for poking/pushing blocks
+        // Fingertip poker collider
         this.poker = document.createElement('a-sphere');
-        this.poker.setAttribute('radius', '0.012');
+        this.poker.setAttribute('radius', '0.011');
         this.poker.setAttribute('color', '#4CC3D9');
         this.poker.setAttribute('opacity', '0.5');
-        this.poker.setAttribute('static-body', 'shape: sphere; sphereRadius: 0.012');
+        this.poker.setAttribute('static-body', 'shape: sphere; sphereRadius: 0.011');
         this.el.sceneEl.appendChild(this.poker);
 
-        // Bind pinch events from A-Frame's hand-tracking-controls
         this.onPinchStart = this.onPinchStart.bind(this);
         this.onPinchEnd = this.onPinchEnd.bind(this);
 
@@ -46,8 +42,6 @@
         const handControls = this.el.components['hand-tracking-controls'];
         if (!handControls || !handControls.bones) return;
 
-        // Index finger tip is joint index 9 in A-Frame's hand-tracking-controls bone array
-        // Fallback to object3D world position if bones aren't populated yet
         const indexTipBone = handControls.bones[9];
         if (indexTipBone) {
           indexTipBone.getWorldPosition(this.pinchPos);
@@ -57,13 +51,16 @@
           this.el.object3D.getWorldQuaternion(this.handQuat);
         }
 
-        // Update fingertip poker collider position
+        // Update fingertip poker position
         this.poker.object3D.position.copy(this.pinchPos);
         if (this.poker.body) {
           this.poker.body.position.set(this.pinchPos.x, this.pinchPos.y, this.pinchPos.z);
         }
 
-        // Move grabbed block smoothly with the pinched fingers
+        // Wake up any block your fingertip gets very close to so pushing works immediately
+        this.wakeNearbyBlocks(0.03);
+
+        // Move grabbed block smoothly with pinched fingers
         if (this.grabbedEl && this.grabbedEl.body) {
           const targetPos = this.pinchPos.clone().add(
             this.grabOffset.clone().applyQuaternion(this.handQuat)
@@ -77,15 +74,27 @@
         }
       },
 
+      wakeNearbyBlocks: function (radius) {
+        const blocks = document.querySelectorAll('.jenga-block');
+        const bPos = new THREE.Vector3();
+        blocks.forEach((b) => {
+          if (b.body && b.body.sleepState === CANNON.Body.SLEEPING) {
+            b.object3D.getWorldPosition(bPos);
+            if (this.pinchPos.distanceTo(bPos) < radius) {
+              b.body.wakeUp();
+            }
+          }
+        });
+      },
+
       onPinchStart: function (evt) {
-        // Use pinch position from event detail if available
         if (evt.detail && evt.detail.position) {
           this.pinchPos.copy(evt.detail.position);
         }
 
         const blocks = document.querySelectorAll('.jenga-block');
         let closestBlock = null;
-        let minDist = 0.08; // 8cm grab radius
+        let minDist = 0.08;
 
         const blockPos = new THREE.Vector3();
         blocks.forEach((block) => {
@@ -99,13 +108,15 @@
 
         if (closestBlock && closestBlock.body) {
           this.grabbedEl = closestBlock;
-          this.grabbedEl.setAttribute('material', 'color', '#FFD166'); // Highlight grabbed block
+          this.grabbedEl.setAttribute('material', 'color', '#FFD166');
 
-          // Switch physics body to kinematic while held so gravity doesn't fight your hand
+          // Wake neighboring blocks so the tower responds naturally when a piece is pulled
+          this.wakeNearbyBlocks(0.25);
+
+          this.grabbedEl.body.wakeUp();
           this.grabbedEl.body.type = CANNON.Body.KINEMATIC;
           this.grabbedEl.body.updateMassProperties();
 
-          // Record relative offset so the block doesn't snap awkwardly to center
           const blockWorldPos = new THREE.Vector3();
           const blockWorldQuat = new THREE.Quaternion();
           this.grabbedEl.object3D.getWorldPosition(blockWorldPos);
@@ -119,13 +130,11 @@
 
       onPinchEnd: function () {
         if (this.grabbedEl && this.grabbedEl.body) {
-          // Restore original wood color
           const origColor = this.grabbedEl.getAttribute('data-color');
           this.grabbedEl.setAttribute('material', 'color', origColor);
 
-          // Restore dynamic physics so gravity and collisions take over again
           this.grabbedEl.body.type = CANNON.Body.DYNAMIC;
-          this.grabbedEl.body.mass = 0.35;
+          this.grabbedEl.body.mass = 0.4;
           this.grabbedEl.body.updateMassProperties();
           this.grabbedEl.body.wakeUp();
 
@@ -135,7 +144,7 @@
     });
 
     /**
-     * Jenga Tower Builder & Reset Manager
+     * Jenga Tower Builder with Zero-Jitter Sleep Initialization
      */
     AFRAME.registerComponent('jenga-tower', {
       schema: {
@@ -143,37 +152,35 @@
       },
 
       init: function () {
-        this.buildTower();
-
-        // Allow tapping the floating reset button with a finger
-        const resetBtn = document.querySelector('#reset-btn');
-        if (resetBtn) {
-          resetBtn.addEventListener('click', () => this.buildTower());
+        // Wait until the physics world is ready before spawning blocks
+        if (this.el.sceneEl.hasLoaded) {
+          this.buildTower();
+        } else {
+          this.el.sceneEl.addEventListener('loaded', () => this.buildTower());
         }
       },
 
       buildTower: function () {
-        // Remove any existing blocks
         const existing = this.el.querySelectorAll('.jenga-block');
         existing.forEach((b) => b.parentNode.removeChild(b));
 
-        // Standard Jenga proportions (scaled for comfortable tabletop VR play)
         const blockLength = 0.24;
         const blockWidth = 0.08;
         const blockHeight = 0.048;
-        const gap = 0.002; // Tiny gap prevents physics jitter at spawn
+        const sideGap = 0.0015; // Tiny horizontal gap prevents side-to-side friction lock
 
-        const tableTopY = 0.80; // Table surface height
-        const towerZ = -0.55;   // Comfortable arm's reach in front of player
+        const tableTopY = 0.80;
+        const towerZ = -0.55;
         const woodShades = ['#D4A373', '#CCD5AE', '#E9EDC9', '#FAEDCD', '#DDB892'];
 
         for (let row = 0; row < this.data.layers; row++) {
           const isEven = row % 2 === 0;
-          const y = tableTopY + blockHeight / 2 + row * (blockHeight + 0.0005);
+          // Exact flush vertical height so blocks don't drop onto each other at spawn
+          const y = tableTopY + blockHeight / 2 + row * blockHeight;
 
           for (let col = -1; col <= 1; col++) {
             const block = document.createElement('a-box');
-            const offset = col * (blockWidth + gap);
+            const offset = col * (blockWidth + sideGap);
 
             const x = isEven ? offset : 0;
             const z = isEven ? towerZ : towerZ + offset;
@@ -188,13 +195,21 @@
             block.setAttribute('depth', blockLength);
             block.setAttribute('position', `${x} ${y} ${z}`);
             block.setAttribute('rotation', `0 ${rotY} 0`);
-            block.setAttribute('material', `color: ${shade}; roughness: 0.7; metalness: 0.05`);
+            block.setAttribute('material', `color: ${shade}; roughness: 0.75; metalness: 0.05`);
 
-            // High friction & zero bounce for realistic wooden block stacking
             block.setAttribute(
               'dynamic-body',
-              'mass: 0.35; linearDamping: 0.15; angularDamping: 0.25'
+              'mass: 0.4; linearDamping: 0.2; angularDamping: 0.35; allowSleep: true; sleepSpeedLimit: 0.2; sleepTimeLimit: 0.2'
             );
+
+            // Put the physics body to sleep the instant it initializes so the tower stands completely still
+            block.addEventListener('body-loaded', () => {
+              if (block.body) {
+                block.body.velocity.set(0, 0, 0);
+                block.body.angularVelocity.set(0, 0, 0);
+                block.body.sleep();
+              }
+            });
 
             this.el.appendChild(block);
           }
@@ -202,11 +217,10 @@
       }
     });
 
-    // Proximity trigger for the 3D Reset Button (so you can tap it with your index finger)
+    // Proximity trigger for the 3D Reset Button
     AFRAME.registerComponent('finger-button', {
       init: function () {
         this.btnPos = new THREE.Vector3();
-        this.fingerPos = new THREE.Vector3();
         this.cooldown = false;
       },
       tick: function () {
@@ -216,18 +230,16 @@
         const hands = document.querySelectorAll('[jenga-hand]');
         hands.forEach((h) => {
           const comp = h.components['jenga-hand'];
-          if (comp && comp.pinchPos) {
-            if (this.btnPos.distanceTo(comp.pinchPos) < 0.06) {
-              this.cooldown = true;
-              this.el.setAttribute('color', '#06D6A0');
-              const tower = document.querySelector('[jenga-tower]');
-              if (tower) tower.components['jenga-tower'].buildTower();
+          if (comp && comp.pinchPos && this.btnPos.distanceTo(comp.pinchPos) < 0.06) {
+            this.cooldown = true;
+            this.el.setAttribute('color', '#06D6A0');
+            const tower = document.querySelector('[jenga-tower]');
+            if (tower) tower.components['jenga-tower'].buildTower();
 
-              setTimeout(() => {
-                this.el.setAttribute('color', '#EF476F');
-                this.cooldown = false;
-              }, 1000);
-            }
+            setTimeout(() => {
+              this.el.setAttribute('color', '#EF476F');
+              this.cooldown = false;
+            }, 1000);
           }
         });
       }
@@ -236,13 +248,12 @@
 </head>
 
 <body>
-  <!-- Request hand-tracking explicitly in WebXR session -->
+  <!-- Increased solver iterations & allowSleep on the physics world -->
   <a-scene
     webxr="requiredFeatures: hand-tracking, local-floor;"
-    physics="gravity: -9.8; iterations: 20; friction: 0.85; restitution: 0.01"
+    physics="gravity: -9.8; iterations: 40; friction: 0.9; restitution: 0.0; allowSleep: true"
     background="color: #1E242B"
   >
-    <!-- Lighting -->
     <a-light type="ambient" color="#FFFFFF" intensity="0.6"></a-light>
     <a-light type="directional" position="1.5 3 1.5" intensity="0.8" castShadow="true"></a-light>
 
@@ -256,18 +267,18 @@
       static-body
     ></a-plane>
 
-    <!-- Jenga Table (Top surface is at Y = 0.80m) -->
+    <!-- Jenga Table (Top surface at Y = 0.80m) -->
     <a-box
       position="0 0.40 -0.55"
       width="1.2"
       height="0.80"
       depth="0.9"
       color="#4A3525"
-      material="roughness: 0.8"
+      material="roughness: 0.85"
       static-body
     ></a-box>
 
-    <!-- Physical Reset Button on the Left Side of the Table -->
+    <!-- Physical Reset Button -->
     <a-cylinder
       id="reset-btn"
       finger-button
@@ -281,42 +292,4 @@
         align="center"
         position="0 0.02 0"
         rotation="-90 0 0"
-        scale="0.18 0.18 0.18"
-        color="#FFFFFF"
-      ></a-text>
-    </a-cylinder>
-
-    <!-- Instructions Sign -->
-    <a-entity position="0 1.45 -1.1">
-      <a-text
-        value="VR HAND-TRACKING JENGA\n• Poke loose blocks with your index finger\n• Pinch thumb + index to grab & place\n• Tap red button on table to reset"
-        align="center"
-        color="#E0E6ED"
-        width="1.8"
-      ></a-text>
-    </a-entity>
-
-    <!-- Jenga Tower Spawn Anchor -->
-    <a-entity jenga-tower="layers: 14"></a-entity>
-
-    <!-- Player Rig with Hand-Tracking Only (No Controllers) -->
-    <a-entity id="rig" position="0 0 0">
-      <a-camera position="0 1.35 0" look-controls="enabled: true"></a-camera>
-
-      <!-- Left Hand -->
-      <a-entity
-        id="left-hand"
-        hand-tracking-controls="hand: left; modelColor: #90E0EF"
-        jenga-hand="hand: left"
-      ></a-entity>
-
-      <!-- Right Hand -->
-      <a-entity
-        id="right-hand"
-        hand-tracking-controls="hand: right; modelColor: #90E0EF"
-        jenga-hand="hand: right"
-      ></a-entity>
-    </a-entity>
-  </a-scene>
-</body>
-</html>
+        scale="0.1
