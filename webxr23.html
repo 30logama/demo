@@ -84,9 +84,9 @@
       AFRAME.registerComponent('throwable', {
         schema: {
           power: { type: 'number', default: 25 },
-          upwardAssist: { type: 'number', default: 0.35 },
-          spinFactor: { type: 'number', default: 4.0 },
-          grabDistance: { type: 'number', default: 0.14 }
+          upwardAssist: { type: 'number', default: 1 },
+          spinFactor: { type: 'number', default: 5.0 },
+          grabDistance: { type: 'number', default: 0.5 }
         },
 
         init: function () {
@@ -276,8 +276,11 @@
         <a-box position="-0.215 0.22 -1" width="0.02" height="0.4" depth="0.45" color="#ef233c" static-body></a-box>
         <a-box position="0.215 0.22 -1" width="0.02" height="0.4" depth="0.45" color="#ef233c" static-body></a-box>
         <a-box position="0 0.22 -1.215" width="0.45" height="0.4" depth="0.02" color="#d90429" static-body></a-box>
-        <a-box position="0 0.22 -0.8" width="0.45" height="0.4" depth="0.02" color="#d90429" static-body></a-box>
+        <a-box position="0 0.22 -0.775" width="0.45" height="0.4" depth="0.02" color="#d90429" static-body></a-box>
       </a-entity>
+      
+        <a-box position="0 0.22 -1.22" width="1" height="1" depth="1" color="#d90429" static-body></a-box>
+      
     </a-scene>
   </body>
 </html>
